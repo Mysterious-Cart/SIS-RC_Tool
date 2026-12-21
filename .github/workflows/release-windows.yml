@@ -1,0 +1,47 @@
+name: Windows release build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-tui.txt playwright==1.66.0 pypdf==7.4.0 pyinstaller==6.22.3
+
+      - name: Build RC_Extractor.exe (onefile)
+        shell: pwsh
+        run: |
+          python -m PyInstaller SIS.spec --noconfirm --distpath dist-onefile --workpath "${{ runner.temp }}\pyi-work"
+          $exe = "dist-onefile\RC_Extractor.exe"
+          if (!(Test-Path $exe)) { throw "build output missing: $exe" }
+          Get-Item $exe | Select-Object Name, Length
+          Get-FileHash $exe -Algorithm SHA256
+
+      - name: Package SIS-RC_Tool.zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist-onefile\RC_Extractor.exe" -DestinationPath "SIS-RC_Tool.zip" -Force
+          Get-Item "SIS-RC_Tool.zip" | Select-Object Name, Length
+          Get-FileHash "SIS-RC_Tool.zip" -Algorithm SHA256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SIS-RC_Tool-windows
+          path: SIS-RC_Tool.zip
+          if-no-files-found: error
