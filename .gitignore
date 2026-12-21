@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+profile/
+logs/
+downloads/
+.pytest_cache/
+dist/
+dist-onefile/
+build/
+*.zip
+*.exe
+.backup*/
