@@ -55,16 +55,33 @@ def read_line(prompt, default=None, secret=False):
     return (val or "").strip() or (default or "")
 
 
-def fetch_classes(page):
-    """[(label, cid)] from the live #classroom select; label falls back to cid."""
+def fetch_classes(page, log=None):
+    """[(label, cid)] from the live #classroom select; label falls back to cid.
+
+    2026-12-21: options whose VALUE is not a numeric class id (e.g. the site's
+    'Select Classroom' prompt - value == label, non-empty so it used to pass the
+    empty-value filter) are skipped LOUDLY instead of being treated as classes;
+    a menu 'all' answer used to fan out to them and burn retry/self-heal cycles
+    on FIELD_SET_FAILED_STUDENTS for a target that can never be filled.
+    """
     opts = page.eval_on_selector_all(
         "#classroom option",
         "els => els.map(e => [e.value, e.textContent.trim()])")
     out = []
+    skipped = []
     for v, t in opts:
         if not v:
             continue
+        if not str(v).strip().isdigit():
+            skipped.append(f"{t or v}={v}")
+            continue
         out.append((t or v, str(v)))
+    if skipped:
+        msg = "fetch_classes: skipped non-class option(s): " + ", ".join(skipped)
+        if log:
+            log(msg)
+        else:
+            print(msg)
     return out
 
 

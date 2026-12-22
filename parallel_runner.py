@@ -62,6 +62,7 @@ import form_tools
 ROSTER_POLL_MS = 400        # pump per roster poll (old loop: 500ms x90)
 ROSTER_BUDGET_S = 45
 GEN_BUDGET_S = 240          # server-side generation can be slow (v3 budget)
+POPUP_TAB_SETTLE_S = 2.0    # wait before reading the report tab's DOM content
 COOLDOWN_STEPS = 3          # ~1.5s pacing between classes on one worker
 COOLDOWN_PUMP_MS = 500
 WORKER_SETUP_BUDGET_S = 30  # extra pages: goto + wait for #formReportCard
@@ -288,6 +289,12 @@ def _fire_stage(stage, event, detail=""):
         pass
 
 
+def verdict_ok(ids_ok, names_ok, title_ok, secs, n_roster):
+    """OK gate: ids_ok proves full roster coverage; detailed multi-page cards
+    emit many page-break sections per student, so sections may exceed n_roster."""
+    return ids_ok and names_ok is not False and title_ok and secs >= n_roster
+
+
 class _Worker:
     """One page + its share of the class queue, driven as a generator."""
 
@@ -307,8 +314,9 @@ class _Worker:
         self.cap = {"uid": None, "gen": None, "body": None, "n": 0,
                     "pre_resps": [], "gen_resps": [], "dialogs": []}
         self.popups = []
+        self.popup_download = False   # popup raised a download -> fail this class
         try:
-            page.on("popup", lambda pg: self.popups.append(pg))
+            page.on("popup", self._on_popup)
         except Exception:
             pass
         try:  # 2026-12-21 JS alert/confirm handler: record + accept (never raise)
@@ -344,6 +352,54 @@ class _Worker:
                 self.cap["gen_resps"].append(resp)
         except Exception as e:
             self.log(f"  [w{self.idx}] response filter error: {e!r:.120}")
+
+    # -- popup-tab capture (report_card.js opens generate via a.target=_blank;
+    # the generate response lands on the POPUP page, not the worker page) ----
+    def _on_popup(self, pg):
+        """Register a popup page and attach its own capture listeners.
+
+        The listener only STASHES the Response object (no nested sync call
+        inside the callback); _drain_caps reads the body from the wait loop.
+        Never raises.
+        """
+        try:
+            self.popups.append(pg)
+            try:
+                pg.on("response", self._on_popup_response)
+            except Exception as e:
+                self.log(f"  [w{self.idx}] !! popup response listener install failed: {e!r:.120}")
+            try:
+                pg.on("download", self._on_popup_download)
+            except Exception as e:
+                self.log(f"  [w{self.idx}] !! popup download listener install failed: {e!r:.120}")
+        except Exception as e:
+            try:
+                self.log(f"  [w{self.idx}] !! popup handler error: {e!r:.120}")
+            except Exception:
+                pass
+
+    def _on_popup_response(self, resp):
+        try:
+            url = resp.url or ""
+            if "/app/reports/report-card/generate" not in url:
+                return
+            status = getattr(resp, "status", None)
+            headers = getattr(resp, "headers", None) or {}
+            ctype = str(headers.get("content-type", "") or "")
+            if status != 200 or "text/html" not in ctype.lower():
+                return
+            self.cap["gen_resps"].append(resp)
+        except Exception as e:
+            self.log(f"  [w{self.idx}] popup response filter error: {e!r:.120}")
+
+    def _on_popup_download(self, download):
+        """A popup download cannot be consumed as HTML: log loudly + flag."""
+        try:
+            self.popup_download = True
+            self.log(f"  [w{self.idx}] !! popup_download_detected: popup page "
+                     f"triggered a download instead of rendering HTML")
+        except Exception:
+            pass
 
     def _on_dialog(self, dialog):
         """Record + accept a JS alert/confirm so it can never freeze a worker.
@@ -507,6 +563,7 @@ class _Worker:
         log = self.log
         self.cap.update(uid=None, gen=None, body=None, n=0,
                         pre_resps=[], gen_resps=[], dialogs=[])
+        self.popup_download = False
         log(f"=== [w{self.idx}] CLASS {label} (id {cid}) ===")
         _fire_stage(self.stage, "class-start", label)
 
@@ -716,7 +773,8 @@ class _Worker:
                     live_rows = rows_now
 
             live_roster = dict(live_rows)
-            live_names = {v: t for v, t in live_roster.items() if t and not t.isdigit()}
+            live_names = {v: form_tools.strip_roster_name_prefix(t)
+                          for v, t in live_roster.items() if t and not t.isdigit()}
             rec["options"] = len(live_roster)
             log(f"  [w{self.idx}] live roster: {len(live_roster)} students | name-text={len(live_names)} "
                 f"| sample={list(live_roster.items())[:2]}")
@@ -739,6 +797,7 @@ class _Worker:
             log(f"  [w{self.idx}] clicked Generate (evaluate)")
             deadline = time.monotonic() + GEN_BUDGET_S
             gen_popup = None
+            gen_tab_seen = {}
             while time.monotonic() < deadline:
                 self._drain_caps()           # read stashed response bodies HERE,
                 # 2026-12-21: a site error popup/dialog during the wait marks
@@ -757,7 +816,54 @@ class _Worker:
                         except Exception:
                             pass
                     break
+                if self.popup_download:      # popup triggered a download: fail fast
+                    break
                 if self.cap["gen"]:          # never nested inside a callback
+                    break
+                # 2026-12-21 popup-tab DOM capture: the generate document opens
+                # in a new tab whose navigation races the popup event (response
+                # already fired), so read the report HTML from the live tab's
+                # DOM once it has settled. content() runs HERE in the pump loop,
+                # never in an event callback; a failed/empty read retries next
+                # tick until the budget expires.
+                tab_pages = list(self.popups)
+                try:
+                    tab_pages.extend(self.page.context.pages)
+                except Exception:
+                    pass
+                seen_tabs = set()
+                for pg in tab_pages:
+                    if id(pg) in seen_tabs:
+                        continue
+                    seen_tabs.add(id(pg))
+                    if "/app/reports/report-card/generate" not in str(
+                            getattr(pg, "url", "") or ""):
+                        continue
+                    try:
+                        if pg.is_closed():
+                            continue
+                    except Exception:
+                        pass
+                    now = time.monotonic()
+                    if id(pg) not in gen_tab_seen:
+                        gen_tab_seen[id(pg)] = now
+                        continue
+                    if now - gen_tab_seen[id(pg)] < POPUP_TAB_SETTLE_S:
+                        continue
+                    try:
+                        html = pg.content()
+                    except Exception as e:
+                        log(f"  [w{self.idx}] popup generate tab content failed: {e!r:.120}")
+                        continue
+                    if not html:
+                        continue
+                    body = html.encode("utf-8")
+                    self.cap["n"] += 1
+                    self.cap["gen"] = f"popup-tab {len(html)} chars text/html"
+                    self.cap["body"] = body
+                    log(f"  [w{self.idx}] generate via popup tab: {len(html):,} chars text/html")
+                    break
+                if self.cap["gen"]:
                     break
                 page.wait_for_timeout(400)   # MUST pump events so listeners fire
                 yield None
@@ -768,6 +874,14 @@ class _Worker:
                 except Exception:
                     pass
             self.popups.clear()
+
+            if self.popup_download:
+                rec["status"] = "POPUP_DOWNLOAD_DETECTED"
+                log(f"  [w{self.idx}] !! {label}: POPUP_DOWNLOAD_DETECTED - "
+                    f"popup page triggered a download instead of HTML; "
+                    f"failing this class (no generate HTML response)")
+                self._fail_shot(label, "bulk_popup_download")
+                return
 
             if gen_popup is not None:
                 popup_text = gen_popup
@@ -804,8 +918,8 @@ class _Worker:
                 path, set(live_roster), live_names, opts["title"])
             rec.update(file=fn, bytes=len(self.cap["body"]), uid=self.cap["uid"], sections=secs,
                        ids_ok=ids_ok, names_ok=names_ok, title_ok=title_ok,
-                       status="OK" if (ids_ok and names_ok is not False and title_ok
-                                       and secs == len(live_roster)) else "CHECK")
+                       status="OK" if verdict_ok(ids_ok, names_ok, title_ok,
+                                                 secs, len(live_roster)) else "CHECK")
             log(f"  [w{self.idx}] saved {fn} ({len(self.cap['body']):,}B) sections={secs}/{len(live_roster)} "
                 f"ids_ok={ids_ok} names_ok={names_ok} title_ok={title_ok} -> {rec['status']}")
             return

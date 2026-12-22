@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 profile/
+profile-chromium/
 logs/
 downloads/
 .pytest_cache/

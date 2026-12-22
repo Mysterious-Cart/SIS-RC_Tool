@@ -18,7 +18,11 @@ import re
 import time
 
 # form fields that are NOT assessment controls (never toggled by the scope logic)
-_SKIP_CTRL_IDS = ("classroom", "reportType", "term", "title")
+_SKIP_CTRL_IDS = ("classroom", "reportType", "term", "title", "students")
+# 'students' added 2026-12-21: the roster multi-select is NOT an assessment control.
+# When a scope spec was given, apply_assessment_scope toggled EVERY student option off
+# (roster names never match 'summative'/'formative'), so Generate died site-side with
+# 'Please fill all required fields' for every class (2026-12-21 live run diagnosis).
 
 SCOPE_PRESETS = {"sf": ["summative", "formative"],
                  "sfa": ["summative", "formative", "attendance"]}
@@ -86,6 +90,17 @@ def clean(chunk):
     return " ".join(t.split())
 
 
+def strip_roster_name_prefix(t):
+    """Strip a leading '[<sid>] ' dropdown-label prefix from a roster name text.
+
+    read_student_rows returns the full option label (e.g. '[102234] Athireach Pen')
+    while card headers carry only the name; verification compares clean names.
+    Live roster rows stay raw for selection/menu consumers."""
+    if not t:
+        return t
+    return re.sub(r"^\[\d+\]\s*", "", str(t))
+
+
 def verify_file(path, live_ids, live_names, title):
     """Verify a saved card against the LIVE roster captured from the site.
 
@@ -95,25 +110,31 @@ def verify_file(path, live_ids, live_names, title):
     html = open(path, encoding="utf-8", errors="replace").read()
     sections = [clean(p) for p in re.split(r"page-break", html)[:-1]]
     doc_ids, names_ok, title_ok = set(), None, True
+    n_hdr = 0
     for s in sections:
         m = STUDENT_HEADER_RE.search(s)
-        if m:
-            doc_ids.add(m.group(2))
-            if m.group(4).strip() != title:
-                title_ok = False
-            if live_names:
-                rn = live_names.get(m.group(2))
-                # CASE-FIX 2026-12-15: compare case-insensitively on BOTH sides.
-                # The proven code lowercased only the card side, so any roster name
-                # with uppercase ("Sok Dara") could never match -> names_ok=False
-                # for every class (frozen 20:32 run: 24/24 CHECK despite matching
-                # ids/titles/sections). Real content mismatches still fail.
-                if rn is None or " ".join(m.group(1).lower().split()) != " ".join(rn.lower().split()):
-                    names_ok = False
-                elif names_ok is None:
-                    names_ok = True
-        elif live_names:
-            names_ok = False
+        if not m:
+            # DETAILED cards span many pages per student: only the first page
+            # carries STUDENT_HEADER_RE, the rest are continuation fragments.
+            continue
+        n_hdr += 1
+        doc_ids.add(m.group(2))
+        if m.group(4).strip() != title:
+            title_ok = False
+        if live_names:
+            rn = live_names.get(m.group(2))
+            # CASE-FIX 2026-12-15: compare case-insensitively on BOTH sides.
+            # The proven code lowercased only the card side, so any roster name
+            # with uppercase ("Sok Dara") could never match -> names_ok=False
+            # for every class (frozen 20:32 run: 24/24 CHECK despite matching
+            # ids/titles/sections). Real content mismatches still fail.
+            if rn is None or " ".join(m.group(1).lower().split()) != " ".join(rn.lower().split()):
+                names_ok = False
+            elif names_ok is None:
+                names_ok = True
+    if live_names and n_hdr < len(live_ids):
+        # A roster student has no header anywhere in the saved card.
+        names_ok = False
     ids_ok = doc_ids == set(live_ids)
     return len(sections), ids_ok, names_ok, title_ok
 

@@ -119,8 +119,24 @@ def _mode_from_env(warn=print):
 #                   the live rosters and prompts interactively.
 # Scope parsing / report-type resolution / verification helpers live in form_tools.py
 # (imported above) - single source of truth shared with parallel_runner.py.
-TITLE = os.environ.get("SIS_TITLE", "").strip() or "Term 1 Report Card"
-TERM = os.environ.get("SIS_TERM", "").strip() or "21"  # Term 1 [2026-08-03 / 2026-12-19]; 22 = Term 2
+TERM_DEFAULT = "21"    # Term 1 [2026-08-03 / 2026-12-19]; 22 = Term 2
+TITLE_DEFAULT = "Term 1 Report Card"
+
+
+def resolve_term_title():
+    """SIS_TERM/SIS_TITLE env resolution ('1'->'21', '2'->'22' menu parity; raw site
+    codes pass through). Single source of truth shared by the dry-run block and the
+    SIS_TARGETS scripted branch in run_console. 2026-12-21: the scripted branch used
+    to assign nothing - TERM/TITLE are function-local (the menu branch tuple-unpacks
+    them), so every env-driven LIVE run died with UnboundLocalError at build_opts;
+    the dry-run gate could never catch it because it exits before that line."""
+    raw_term = os.environ.get("SIS_TERM", "").strip()
+    term = sis_select.TERM_CODES.get(raw_term, raw_term) or TERM_DEFAULT
+    title = os.environ.get("SIS_TITLE", "").strip() or TITLE_DEFAULT
+    return term, title
+
+
+TERM, TITLE = resolve_term_title()
 REPORT_TYPE_DEFAULT = "basic"   # legacy site default, used when the choice is skipped/empty
 
 
@@ -283,7 +299,7 @@ def run_console() -> int:
         KNOWN_ROSTERS = {}     # selection-time rosters -> generation-stage self-heal source
         st_classes = progress_bars.StageLine("Fetching classes")
         st_classes.start("reading the live #classroom dropdown ...")
-        live_classes = sis_select.fetch_classes(page)
+        live_classes = sis_select.fetch_classes(page, log=log)
         st_classes.finish(f"{len(live_classes)} class(es)" if live_classes else "no options found",
                           ok=bool(live_classes))
         if not live_classes:
@@ -297,7 +313,8 @@ def run_console() -> int:
             except ValueError as e:
                 say("FATAL: SIS_TARGETS:", e); sys.exit(6)
             MODE = _mode_from_env(say)
-            log("targets from env:", TARGETS, "| mode", MODE)
+            TERM, TITLE = resolve_term_title()  # scripted runs must not rely on menu locals
+            log("targets from env:", TARGETS, "| mode", MODE, "| term", TERM, "| title", TITLE)
             if MODE == "student":
                 STUDENTS = sis_select.choose_students(page, TARGETS, log=log, shot_dir=SCRATCH,
                                                       rosters_out=KNOWN_ROSTERS)
