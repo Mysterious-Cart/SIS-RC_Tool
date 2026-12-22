@@ -330,6 +330,9 @@ class TestPopupTabDomCapture(unittest.TestCase):
 
             def click_hook():
                 page.context.pages.append(tab)
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=b"abcdef1234567", ctype="text/plain"))
 
             page.click_hook = click_hook
             rec = {"cid": "601", "label": "9A"}
@@ -348,7 +351,7 @@ class TestPopupTabDomCapture(unittest.TestCase):
             self.assertEqual(tab.content_calls, 1)
             self.assertEqual(elapsed, 2.0)                 # settle gate, not the budget
             self.assertLess(elapsed, pr.GEN_BUDGET_S)
-            self.assertEqual(tab.close_calls, 0)           # never closed by us
+            self.assertEqual(tab.close_calls, 1)           # captured tab closed
             self.assertEqual(rec["status"], "OK")
             expected_path = os.path.join(td, "9A_Term 1.html")
             with open(expected_path, "rb") as f:
@@ -364,6 +367,9 @@ class TestPopupTabDomCapture(unittest.TestCase):
 
             def click_hook():
                 page.context.pages.append(tab)
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=b"abcdef1234567", ctype="text/plain"))
 
             page.click_hook = click_hook
             rec = {"cid": "601", "label": "9A"}
@@ -377,7 +383,7 @@ class TestPopupTabDomCapture(unittest.TestCase):
             self.assertEqual(worker.cap["body"], BIG_CARD_HTML.encode("utf-8"))
             self.assertLess(elapsed, 5.0)                  # retried, not budget-long
             self.assertEqual(rec["status"], "OK")
-            self.assertEqual(tab.close_calls, 0)
+            self.assertEqual(tab.close_calls, 1)
 
     def test_non_generate_tab_url_is_ignored(self):
         with tempfile.TemporaryDirectory() as td:
@@ -390,6 +396,9 @@ class TestPopupTabDomCapture(unittest.TestCase):
 
             def click_hook():
                 page.context.pages.append(tab)
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=b"abcdef1234567", ctype="text/plain"))
 
             page.click_hook = click_hook
             rec = {"cid": "601", "label": "9A"}
@@ -404,6 +413,204 @@ class TestPopupTabDomCapture(unittest.TestCase):
             self.assertFalse(any("generate via popup tab" in m for m in logs))
             self.assertLess(elapsed, 5.0)
             self.assertEqual(tab.close_calls, 0)
+
+    # -- 2026-12-22 cross-class contamination regression tests --------------
+    def test_capture_binds_to_current_uid_and_closes_only_captured_tab(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs, page, clock = [], FakePage(), FakeClock()
+            page.clock = clock
+            worker = self._worker(page, td, logs)
+            first = FakeTabPage(html="<div>WRONG CLASS 7A</div>")
+            second_uid = "0123456789abc"
+            second = FakeTabPage(
+                url=("https://example.invalid/app/reports/report-card/"
+                     f"generate?uid={second_uid}"),
+                html=BIG_CARD_HTML)
+            started = clock.now
+
+            def click_hook():
+                page.context.pages.extend([first, second])
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=second_uid.encode(), ctype="text/plain"))
+
+            page.click_hook = click_hook
+            rec = {"cid": "601", "label": "9A"}
+            with patch.object(pr, "time", clock):
+                drive(worker.process_class("9A", "601", rec))
+            elapsed = clock.now - started
+
+            self.assertEqual(worker.cap["uid"], second_uid)
+            self.assertEqual(worker.cap["body"], BIG_CARD_HTML.encode("utf-8"))
+            self.assertTrue(any("generate via popup tab:" in m for m in logs))
+            self.assertEqual(second.content_calls, 1)
+            self.assertEqual(second.close_calls, 1)
+            self.assertTrue(second.closed)
+            self.assertEqual(first.content_calls, 0)       # other uid: never read
+            self.assertEqual(first.close_calls, 0)         # other uid: never closed
+            self.assertFalse(first.closed)
+            self.assertEqual(elapsed, pr.POPUP_TAB_SETTLE_S)
+            self.assertEqual(rec["status"], "OK")
+            with open(os.path.join(td, "9A_Term 1.html"), "rb") as f:
+                self.assertEqual(f.read(), BIG_CARD_HTML.encode("utf-8"))
+
+    def test_missing_uid_skips_tab_scan_even_with_matching_tab(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs, page, clock = [], FakePage(), FakeClock()
+            page.clock = clock
+            worker = self._worker(page, td, logs)
+            tab = FakeTabPage()                           # matching GEN_URL
+            started = clock.now
+
+            def click_hook():
+                page.context.pages.append(tab)
+
+            page.click_hook = click_hook
+            rec = {"cid": "601", "label": "9A"}
+            with patch.object(pr, "GEN_BUDGET_S", 1.0), patch.object(pr, "time", clock):
+                drive(worker.process_class("9A", "601", rec))
+            elapsed = clock.now - started
+
+            self.assertIsNone(worker.cap["uid"])
+            self.assertEqual(rec["status"], "NO_GENERATE_RESPONSE")
+            self.assertIsNone(worker.cap["gen"])
+            self.assertIsNone(worker.cap["body"])
+            self.assertEqual(tab.content_calls, 0)
+            self.assertEqual(tab.close_calls, 0)
+            self.assertFalse(tab.closed)
+            self.assertFalse(any("generate via popup tab" in m for m in logs))
+            self.assertLess(elapsed, 5.0)
+
+    def test_stale_tab_with_other_uid_is_never_read_or_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs, page, clock = [], FakePage(), FakeClock()
+            page.clock = clock
+            worker = self._worker(page, td, logs)
+            stale = FakeTabPage()                          # earlier class uid
+            current_uid = "0123456789abc"
+            started = clock.now
+
+            def click_hook():
+                page.context.pages.append(stale)
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=current_uid.encode(), ctype="text/plain"))
+
+            page.click_hook = click_hook
+            rec = {"cid": "601", "label": "9A"}
+            with patch.object(pr, "GEN_BUDGET_S", 1.0), patch.object(pr, "time", clock):
+                drive(worker.process_class("9A", "601", rec))
+            elapsed = clock.now - started
+
+            self.assertEqual(worker.cap["uid"], current_uid)
+            self.assertEqual(rec["status"], "NO_GENERATE_RESPONSE")
+            self.assertIsNone(worker.cap["gen"])
+            self.assertIsNone(worker.cap["body"])
+            self.assertEqual(stale.content_calls, 0)
+            self.assertEqual(stale.close_calls, 0)
+            self.assertFalse(stale.closed)
+            self.assertFalse(any("generate via popup tab" in m for m in logs))
+            self.assertLess(elapsed, 5.0)
+
+    def test_uid_bound_tab_not_read_before_settle_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs, page, clock = [], FakePage(), FakeClock()
+            page.clock = clock
+            worker = self._worker(page, td, logs)
+            read_times = []
+
+            class TimedTab(FakeTabPage):
+                def content(self):
+                    read_times.append(clock.now)
+                    return super().content()
+
+            tab = TimedTab()
+            started = clock.now
+
+            def click_hook():
+                page.context.pages.append(tab)
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=b"abcdef1234567", ctype="text/plain"))
+
+            page.click_hook = click_hook
+            rec = {"cid": "601", "label": "9A"}
+            with patch.object(pr, "time", clock):
+                drive(worker.process_class("9A", "601", rec))
+
+            self.assertEqual(len(read_times), 1)
+            self.assertGreaterEqual(read_times[0] - started, pr.POPUP_TAB_SETTLE_S)
+            self.assertEqual(read_times[0] - started, 2.0)
+            self.assertEqual(tab.content_calls, 1)
+            self.assertEqual(tab.close_calls, 1)
+            self.assertEqual(worker.cap["body"], BIG_CARD_HTML.encode("utf-8"))
+            self.assertEqual(rec["status"], "OK")
+
+    def test_single_tab_happy_path_still_captures_and_logs(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs, page, clock = [], FakePage(), FakeClock()
+            page.clock = clock
+            worker = self._worker(page, td, logs)
+            tab = FakeTabPage()
+            started = clock.now
+
+            def click_hook():
+                page.context.pages.append(tab)
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=b"abcdef1234567", ctype="text/plain"))
+
+            page.click_hook = click_hook
+            rec = {"cid": "601", "label": "9A"}
+            with patch.object(pr, "time", clock):
+                drive(worker.process_class("9A", "601", rec))
+
+            self.assertEqual(worker.cap["uid"], "abcdef1234567")
+            self.assertEqual(worker.cap["body"], BIG_CARD_HTML.encode("utf-8"))
+            self.assertEqual(
+                worker.cap["gen"],
+                f"popup-tab {len(BIG_CARD_HTML)} chars text/html")
+            self.assertTrue(any(
+                f"generate via popup tab: {len(BIG_CARD_HTML):,} chars text/html" in m
+                for m in logs))
+            self.assertEqual(tab.content_calls, 1)
+            self.assertEqual(tab.close_calls, 1)
+            self.assertTrue(tab.closed)
+            self.assertEqual(rec["status"], "OK")
+            self.assertEqual(clock.now - started, pr.POPUP_TAB_SETTLE_S)
+            expected = os.path.join(td, "9A_Term 1.html")
+            with open(expected, "rb") as f:
+                self.assertEqual(f.read(), BIG_CARD_HTML.encode("utf-8"))
+
+    def test_captured_tab_close_failure_is_logged_and_never_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs, page, clock = [], FakePage(), FakeClock()
+            page.clock = clock
+            worker = self._worker(page, td, logs)
+
+            class StubbornTab(FakeTabPage):
+                def close(self):
+                    self.close_calls += 1
+                    raise RuntimeError("tab already gone")
+
+            tab = StubbornTab()
+
+            def click_hook():
+                page.context.pages.append(tab)
+                page.emit("response", FakeResponse(
+                    url="https://example.invalid/app/reports/report-card/pre-check",
+                    body=b"abcdef1234567", ctype="text/plain"))
+
+            page.click_hook = click_hook
+            rec = {"cid": "601", "label": "9A"}
+            with patch.object(pr, "time", clock):
+                drive(worker.process_class("9A", "601", rec))
+
+            self.assertEqual(worker.cap["body"], BIG_CARD_HTML.encode("utf-8"))
+            self.assertTrue(any("popup generate tab close failed" in m for m in logs))
+            self.assertTrue(any("generate via popup tab:" in m for m in logs))
+            self.assertEqual(tab.close_calls, 1)
+            self.assertEqual(rec["status"], "OK")
 
 
 if __name__ == "__main__":

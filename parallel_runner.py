@@ -826,45 +826,59 @@ class _Worker:
                 # DOM once it has settled. content() runs HERE in the pump loop,
                 # never in an event callback; a failed/empty read retries next
                 # tick until the budget expires.
-                tab_pages = list(self.popups)
-                try:
-                    tab_pages.extend(self.page.context.pages)
-                except Exception:
-                    pass
-                seen_tabs = set()
-                for pg in tab_pages:
-                    if id(pg) in seen_tabs:
-                        continue
-                    seen_tabs.add(id(pg))
-                    if "/app/reports/report-card/generate" not in str(
-                            getattr(pg, "url", "") or ""):
-                        continue
+                # 2026-12-22 cross-class contamination fix: bind the scan to
+                # THIS class's pre-check uid (self.cap['uid']). With multiple
+                # workers sharing one browser context, a generate tab from an
+                # earlier class or another worker must never be read; if the
+                # uid is not captured yet, skip the tab scan this tick (the
+                # response-listener and download fail-fast paths are untouched).
+                uid_now = str(self.cap.get("uid") or "")
+                if uid_now:
+                    tab_pages = list(self.popups)
                     try:
-                        if pg.is_closed():
-                            continue
+                        tab_pages.extend(self.page.context.pages)
                     except Exception:
                         pass
-                    now = time.monotonic()
-                    if id(pg) not in gen_tab_seen:
-                        gen_tab_seen[id(pg)] = now
-                        continue
-                    if now - gen_tab_seen[id(pg)] < POPUP_TAB_SETTLE_S:
-                        continue
-                    try:
-                        html = pg.content()
-                    except Exception as e:
-                        log(f"  [w{self.idx}] popup generate tab content failed: {e!r:.120}")
-                        continue
-                    if not html:
-                        continue
-                    body = html.encode("utf-8")
-                    self.cap["n"] += 1
-                    self.cap["gen"] = f"popup-tab {len(html)} chars text/html"
-                    self.cap["body"] = body
-                    log(f"  [w{self.idx}] generate via popup tab: {len(html):,} chars text/html")
-                    break
-                if self.cap["gen"]:
-                    break
+                    seen_tabs = set()
+                    for pg in tab_pages:
+                        if id(pg) in seen_tabs:
+                            continue
+                        seen_tabs.add(id(pg))
+                        pg_url = str(getattr(pg, "url", "") or "")
+                        if "/app/reports/report-card/generate" not in pg_url:
+                            continue
+                        if uid_now not in pg_url:
+                            continue      # not THIS class's tab (shared context)
+                        try:
+                            if pg.is_closed():
+                                continue
+                        except Exception:
+                            pass
+                        now = time.monotonic()
+                        if id(pg) not in gen_tab_seen:
+                            gen_tab_seen[id(pg)] = now
+                            continue
+                        if now - gen_tab_seen[id(pg)] < POPUP_TAB_SETTLE_S:
+                            continue
+                        try:
+                            html = pg.content()
+                        except Exception as e:
+                            log(f"  [w{self.idx}] popup generate tab content failed: {e!r:.120}")
+                            continue
+                        if not html:
+                            continue
+                        body = html.encode("utf-8")
+                        self.cap["n"] += 1
+                        self.cap["gen"] = f"popup-tab {len(html)} chars text/html"
+                        self.cap["body"] = body
+                        log(f"  [w{self.idx}] generate via popup tab: {len(html):,} chars text/html")
+                        try:
+                            pg.close()
+                        except Exception as e:
+                            log(f"  [w{self.idx}] popup generate tab close failed: {e!r:.120}")
+                        break
+                    if self.cap["gen"]:
+                        break
                 page.wait_for_timeout(400)   # MUST pump events so listeners fire
                 yield None
             self._drain_caps()               # final drain (response may land late)
